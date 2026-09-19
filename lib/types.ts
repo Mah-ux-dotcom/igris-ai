@@ -152,11 +152,15 @@ export function severityFromBand(band: RiskBand): CaseSeverity {
   return 'low';
 }
 
+// Verdict thresholds are intentionally identical to bandFromScore's
+// thresholds (75/50/25) so risk band and verdict can never disagree
+// (e.g. "low" risk band paired with a "Suspicious" verdict). If either
+// table changes, change both together.
 export function verdictFromScore(score: number, evidenceCount: number): Verdict {
   if (evidenceCount === 0 && score === 0) return 'LIKELY_BENIGN';
-  if (score >= 80) return 'MALICIOUS';
+  if (score >= 75) return 'MALICIOUS';
   if (score >= 50) return 'HIGH_RISK';
-  if (score >= 20) return 'SUSPICIOUS';
+  if (score >= 25) return 'SUSPICIOUS';
   return 'LIKELY_BENIGN';
 }
 

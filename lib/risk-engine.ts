@@ -35,6 +35,18 @@ export function factorsToEvidence(factors: RiskFactor[]): EvidenceItem[] {
     }));
 }
 
+// Optional evidence-quality signal. When provided (currently only by the
+// Email scanner), confidence is driven by the SPECIFICITY of the evidence
+// (how many factors are strong/contextual vs. weak/informational) and by
+// whether the LLM validation layer agreed — not merely by how many factors
+// exist. This is additive and opt-in: omitting it preserves the exact
+// legacy count-based formula below for every other scanner.
+export interface ConfidenceQuality {
+  strongSignalCount: number;
+  weakSignalCount: number;
+  llmAgreement?: 'agree' | 'disagree' | 'uncertain';
+}
+
 // Evidence-based confidence: reflects how much evidence supports the conclusion,
 // NOT how severe the threat is. More evidence = higher confidence in the assessment.
 export function computeConfidence(
@@ -42,7 +54,22 @@ export function computeConfidence(
   scanType: string,
   hasLLM: boolean,
   externalIntelAvailable: boolean,
+  quality?: ConfidenceQuality,
 ): number {
+  if (quality) {
+    let conf = 0.2;
+    conf += Math.min(0.3, quality.strongSignalCount * 0.12);
+    conf += Math.min(0.1, quality.weakSignalCount * 0.02);
+    if (hasLLM) {
+      if (quality.llmAgreement === 'agree') conf += 0.15;
+      else if (quality.llmAgreement === 'uncertain') conf += 0.03;
+      else if (quality.llmAgreement === 'disagree') conf -= 0.1;
+      else conf += 0.05;
+    }
+    if (externalIntelAvailable) conf += 0.1;
+    return Math.max(0.15, Math.min(0.95, conf));
+  }
+
   // Base confidence from evidence quantity
   let conf = 0.3;
   conf += Math.min(0.35, evidenceCount * 0.07);
@@ -94,8 +121,10 @@ export function actionsForRisk(
     });
   }
 
-  // Financial fraud
-  if (threatCategory.includes('financial') || threatCategory.includes('fraud') || threatCategory.includes('invoice')) {
+  // Financial fraud (includes Business Email Compromise, which is inherently
+  // a financial-fraud attempt even though its category string leads with
+  // "compromise" rather than "financial"/"fraud")
+  if (threatCategory.includes('financial') || threatCategory.includes('fraud') || threatCategory.includes('invoice') || threatCategory.includes('compromise')) {
     actions.push({
       action: 'Verify payment instructions independently',
       type: 'recommendation',
@@ -108,8 +137,8 @@ export function actionsForRisk(
     });
   }
 
-  // Impersonation
-  if (threatCategory.includes('impersonation')) {
+  // Impersonation (BEC is a form of impersonation too — see note above)
+  if (threatCategory.includes('impersonation') || threatCategory.includes('compromise')) {
     actions.push({
       action: 'Verify sender identity independently',
       type: 'recommendation',
