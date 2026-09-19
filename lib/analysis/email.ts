@@ -25,6 +25,7 @@ import {
   detectDestinationChange,
   detectFinancialStrong,
   detectFinancialWeak,
+  detectLargeMonetaryAmount,
   detectCredentialNegation,
   detectCredentialStrong,
   detectCredentialWeak,
@@ -345,12 +346,32 @@ export function analyzeEmail(input: EmailInput): EmailAnalysis {
   const isBEC = authorityClaims.length > 0 && actionRequests.length > 0 && (finStrong.length > 0 || finDestChange.length > 0);
 
   if (isBEC) {
-    let weight = 25;
+    // Severity scales with the NUMBER of independent, structurally distinct
+    // dimensions reinforcing the core claim+request+financial-ask pattern —
+    // not with how many keywords happened to match. Each dimension below is
+    // a genuinely different fact about the message (who they claim to be,
+    // how forcefully they're rushing you, whether they're asking you to hide
+    // it, whether the payment destination itself is suspicious, how precise
+    // the amount is), so they're counted once each regardless of how many
+    // phrases within that dimension matched (urgencyConsumed/secrecyConsumed
+    // prevent the same signal from also scoring as a standalone factor).
+    // The marginal weight of each additional dimension increases, reflecting
+    // that a fully-loaded combination (claim + request + urgency + secrecy +
+    // a changed destination + a precise amount) is disproportionately more
+    // indicative of real BEC than any single one of those facts alone.
     const reinforcing: string[] = [];
-    if (secrecySignals.length > 0) { weight += 10; secrecyConsumed = true; reinforcing.push('secrecy/bypass-verification language'); }
-    if (urgencyPhrasesAll.length > 0) { weight += 6; urgencyConsumed = true; reinforcing.push('urgency language'); }
-    if (finDestChange.length > 0) { weight += 10; reinforcing.push('a changed/new payment destination'); }
-    else if (finStrong.length > 0) { weight += 5; reinforcing.push('a direct wire/transfer request'); }
+    let dimensionCount = 0;
+    if (secrecySignals.length > 0) { dimensionCount++; secrecyConsumed = true; reinforcing.push('secrecy/bypass-verification language'); }
+    if (urgencyPhrasesAll.length > 0) { dimensionCount++; urgencyConsumed = true; reinforcing.push('urgency language'); }
+    if (finDestChange.length > 0) { dimensionCount++; reinforcing.push('a changed/new payment destination'); }
+    const largeAmount = detectLargeMonetaryAmount(fullText);
+    if (largeAmount) { dimensionCount++; reinforcing.push(`a specific high-value amount (${largeAmount})`); }
+    if (reinforcing.length === 0 && finStrong.length > 0) reinforcing.push('a direct wire/transfer request');
+
+    const BEC_BASE_WEIGHT = 28;
+    const REINFORCEMENT_INCREMENTS = [10, 12, 14, 16]; // marginal weight for the 1st..4th reinforcing dimension
+    const reinforcementBonus = REINFORCEMENT_INCREMENTS.slice(0, dimensionCount).reduce((s, w) => s + w, 0);
+    const weight = BEC_BASE_WEIGHT + reinforcementBonus;
 
     factors.push({
       label: 'Executive authority claim combined with a financial request',

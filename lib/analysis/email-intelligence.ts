@@ -135,10 +135,30 @@ const SECRECY_PHRASES = [
   "don't discuss this with", 'do not tell anyone', "don't tell anyone",
   "i'm in a meeting", 'i am in a meeting', 'i am currently in a meeting',
   'do not mention this', 'without informing', 'do not cc',
+  'keep this quiet', 'this stays between us', 'needs to remain confidential',
+  'needs to stay confidential', 'no one else needs to know', 'nobody else needs to know',
+  "i'll explain later", 'i will explain later',
+];
+
+// Phrase lists can never enumerate every paraphrase of "don't tell anyone" /
+// "keep this quiet" — these bounded regexes catch the common grammatical
+// shapes (verb + a short same-clause gap + "anyone"/"the team"/etc.) without
+// resorting to an unbounded wildcard that could span unrelated sentences.
+const SECRECY_REGEX: RegExp[] = [
+  /\bdon'?t\s+(tell|mention|inform|loop in|cc)\b[^.?!]{0,20}\b(anyone|anybody|the team|others|him|her|them)\b/i,
+  /\bdo not\s+(tell|mention|inform|loop in|cc)\b[^.?!]{0,20}\b(anyone|anybody|the team|others|him|her|them)\b/i,
+  /\bkeep\s+(this|it)\s+(quiet|confidential|between us|private)\b/i,
+  /\bthis\s+(needs to|should|must)\s+(stay|remain)\s+(confidential|private|between us|quiet)\b/i,
 ];
 
 export function detectSecrecySignals(text: string): string[] {
-  return matchPhrases(text, SECRECY_PHRASES);
+  const phraseMatches = matchPhrases(text, SECRECY_PHRASES);
+  const regexMatches: string[] = [];
+  for (const re of SECRECY_REGEX) {
+    const m = text.match(re);
+    if (m) regexMatches.push(m[0].trim());
+  }
+  return Array.from(new Set([...phraseMatches, ...regexMatches]));
 }
 
 // --- Financial / BEC ---------------------------------------------------------
@@ -156,6 +176,16 @@ const FINANCIAL_STRONG_PHRASES = [
   'initiate a transfer', 'release the payment',
 ];
 
+// A fixed phrase list can't cover every way of saying "move this specific
+// amount of money" (e.g. "wire $48,000", "transfer €10,000 today"). These
+// bounded regexes catch the verb-plus-amount grammatical pattern, which is
+// the actual structural signal of a concrete transfer instruction.
+const FINANCIAL_STRONG_REGEX: RegExp[] = [
+  /\bwire\s+(\$|usd|eur|gbp)?\s?[\d][\d,]*/i,
+  /\btransfer\s+(\$|usd|eur|gbp)?\s?[\d][\d,]*/i,
+  /\bsend\s+(\$|usd|eur|gbp)?\s?[\d][\d,]{2,}\b/i,
+];
+
 const FINANCIAL_WEAK_PHRASES = [
   'payment', 'invoice', 'bank transfer', 'account number', 'routing number',
   'iban', 'swift', 'beneficiary', 'sort code', 'outstanding payment',
@@ -167,11 +197,31 @@ export function detectDestinationChange(text: string): string[] {
 }
 
 export function detectFinancialStrong(text: string): string[] {
-  return matchPhrases(text, FINANCIAL_STRONG_PHRASES);
+  const phraseMatches = matchPhrases(text, FINANCIAL_STRONG_PHRASES);
+  const regexMatches: string[] = [];
+  for (const re of FINANCIAL_STRONG_REGEX) {
+    const m = text.match(re);
+    if (m) regexMatches.push(m[0].trim());
+  }
+  return Array.from(new Set([...phraseMatches, ...regexMatches]));
 }
 
 export function detectFinancialWeak(text: string): string[] {
   return matchPhrases(text, FINANCIAL_WEAK_PHRASES);
+}
+
+// A specific, precise monetary figure (as opposed to a vague "process the
+// payment") is itself a distinguishing marker of a concrete fraud attempt —
+// real BEC lures name an exact amount. Only fires on amounts >= 1000 so an
+// ordinary "$50 reimbursement" mention doesn't count as aggravating.
+export function detectLargeMonetaryAmount(text: string): string | null {
+  const matches = text.match(/[$€£]\s?\d{1,3}(?:,\d{3})+(?:\.\d{2})?|[$€£]\s?\d{4,}(?:\.\d{2})?|\b(?:usd|eur|gbp)\s?\d{1,3}(?:,\d{3})+\b/gi);
+  if (!matches) return null;
+  for (const m of matches) {
+    const numeric = parseFloat(m.replace(/[^0-9.]/g, ''));
+    if (numeric >= 1000) return m.trim();
+  }
+  return null;
 }
 
 // --- Credential phishing ------------------------------------------------------
