@@ -20,8 +20,35 @@ const OTP_RELAY_PHRASES = [
   'reply with the code', 'text me the code',
 ];
 
+// A fixed phrase list can't cover every real phrasing of a relay request
+// ("reply to this message with the 6-digit verification code that was just
+// sent to your phone" contains none of the literal phrases above). This
+// bounded regex instead recognizes the underlying grammatical pattern: a
+// relay-style verb followed, within the same clause, by a reference to a
+// code/OTP/PIN.
+const OTP_RELAY_REQUEST_REGEX: RegExp[] = [
+  /\b(reply|respond|send|text|give|share|provide|confirm|read)\b[^.?!]{0,50}\b(code|otp|pin|passcode)\b/i,
+  /\bwhat(?:'s| is)\b[^.?!]{0,20}\b(code|otp|pin)\b/i,
+];
+
+// If the message is warning the recipient NOT to share a code (the same
+// words a phishing request would use, but negated), it's security guidance,
+// not a relay request — checked before the request patterns above.
+const OTP_RELAY_NEGATION_REGEX: RegExp[] = [
+  /\b(never|do not|don'?t|should not|shouldn'?t)\b[^.?!]{0,40}\b(share|give|provide|send|tell)\b[^.?!]{0,40}\b(code|otp|pin|passcode)\b/i,
+  /\bwill never ask\b[^.?!]{0,40}\b(code|otp|pin|passcode)\b/i,
+];
+
 export function detectOtpRelayRequest(text: string): string[] {
-  return matchPhrases(text, OTP_RELAY_PHRASES);
+  const negated = OTP_RELAY_NEGATION_REGEX.some((re) => re.test(text));
+  if (negated) return [];
+
+  const matches = matchPhrases(text, OTP_RELAY_PHRASES);
+  for (const re of OTP_RELAY_REQUEST_REGEX) {
+    const m = text.match(re);
+    if (m) matches.push(m[0].trim());
+  }
+  return Array.from(new Set(matches));
 }
 
 // A bare mention of a code/OTP without a relay request is neutral —
