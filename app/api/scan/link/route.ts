@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { analyzeLink } from '@/lib/analysis/link';
+import { analyzeLink, deriveLinkThreatCategory } from '@/lib/analysis/link';
 import { computeRisk, factorsToEvidence, actionsForRisk, standardLimitations, computeConfidence } from '@/lib/risk-engine';
-import { ScanResult, severityFromBand } from '@/lib/types';
-import { runLLM, isLLMConfigured, IGRIS_SYSTEM_PROMPT } from '@/lib/llm';
+import { ScanResult, severityFromBand, verdictLabel as verdictLabelFor } from '@/lib/types';
+import { runLLM, isLLMConfigured } from '@/lib/llm';
+import { buildGenericSystemPrompt, buildGenericUserPrompt, parseScanLLMResponse, reconcileScanVerdict } from '@/lib/analysis/scan-llm';
 import { supabase } from '@/lib/supabase';
 import crypto from 'crypto';
 
@@ -24,65 +25,71 @@ export async function POST(req: NextRequest) {
     const analysis = analyzeLink(url);
     const risk = computeRisk(analysis.factors, 'link');
     const inputHash = crypto.createHash('sha256').update(url).digest('hex').slice(0, 16);
+    const threatCategory = deriveLinkThreatCategory(analysis);
 
+    let llmParsed: ReturnType<typeof parseScanLLMResponse> | undefined;
     let llmReasoning: string | undefined;
-    const llmReady = isLLMConfigured();
+    const llmReady = isLLMConfigured() && !analysis.parseFailed;
     if (llmReady && analysis.urlInfo) {
       try {
-        const userPrompt = `Analyze this URL:
-
-URL: ${url}
-PARSED COMPONENTS:
+        const evidenceLines = analysis.factors.filter((f) => f.weight > 0).map((f) => `- [${f.category}] ${f.label}: ${f.detail} (+${f.weight})`).join('\n') || '- No specific indicators detected';
+        const contextLines = `PARSED COMPONENTS:
 - Scheme: ${analysis.urlInfo.protocol}
 - Hostname: ${analysis.urlInfo.hostname}
 - Path: ${analysis.urlInfo.path}
 - Query: ${analysis.urlInfo.query}
 - Is IP address: ${analysis.urlInfo.isIp}
 - TLD: .${analysis.urlInfo.tld}
-- Subdomains: ${analysis.urlInfo.subdomains.length > 0 ? analysis.urlInfo.subdomains.join('.') : 'none'}
-
-DETERMINISTIC EVIDENCE:
-${analysis.factors.filter((f) => f.weight > 0).map((f) => `- [${f.category}] ${f.label}: ${f.detail} (+${f.weight})`).join('\n') || '- No specific indicators detected'}
-
-INDICATORS:
-${analysis.indicators.map((i) => `- [${i.severity}] ${i.type}: ${i.value}`).join('\n') || '- none'}
-
-RISK SCORE: ${risk.score}/100 (${risk.band})
-VERDICT FROM DETERMINISTIC ANALYSIS: ${risk.verdict}
-
-EXTERNAL INTELLIGENCE STATUS — ALL UNAVAILABLE:
-- Domain reputation: NOT CHECKED (no provider configured)
-- IP reputation: NOT CHECKED
-- Known-malware database: NOT CHECKED
-- Phishing database: NOT CHECKED
-- WHOIS/DNS: NOT CHECKED
-- SSL/TLS certificate: NOT CHECKED
-
-IMPORTANT: Do NOT call a domain malicious merely because it is unusual or has a small edit distance to a brand. If brand impersonation is inferred, explain why it is suspicious but NOT confirmed malicious without external reputation. The absence of external intelligence does NOT mean the URL is safe — it means its reputation is unknown.
-
-This is a URL analysis — there is no email sender. Do NOT recommend "block sender."`;
-        llmReasoning = await runLLM(IGRIS_SYSTEM_PROMPT, [{ role: 'user', content: userPrompt }], { maxTokens: 1000 });
+- Registrable apex (bounded heuristic, not a full public-suffix resolution): ${analysis.hostnameApex?.apexDomain}`;
+        const userPrompt = buildGenericUserPrompt({
+          artifactLabel: 'URL',
+          evidenceLines,
+          contextLines,
+          riskScore: risk.score,
+          riskBand: risk.band,
+          preliminaryVerdict: risk.verdict,
+          externalStatusLines: '- Domain reputation: NOT CHECKED (no provider configured)\n- IP reputation: NOT CHECKED\n- Known-malware/phishing database: NOT CHECKED\n- WHOIS/DNS/domain age: NOT CHECKED\n- SSL/TLS certificate details: NOT CHECKED\n- Redirect-chain following: NOT PERFORMED (this URL was not actually fetched)',
+          untrustedContent: `URL: ${url}`,
+          extraInstruction: 'Do NOT call this domain malicious merely because it is unusual or has a small edit distance to a brand, and do NOT claim the URL is safe merely because no reputation database was checked — its reputation is unknown, not verified clean.',
+        });
+        const raw = await runLLM(buildGenericSystemPrompt('URL'), [{ role: 'user', content: userPrompt }], { maxTokens: 900 });
+        llmParsed = parseScanLLMResponse(raw);
+        llmReasoning = llmParsed.narrative;
       } catch {
         llmReasoning = undefined;
+        llmParsed = undefined;
       }
     }
 
-    const threatCategory = analysis.indicators.some((i) => i.type === 'brand_impersonation')
-      ? 'brand_phishing'
-      : analysis.indicators.some((i) => i.type === 'credential_path')
-        ? 'credential_harvesting'
-        : analysis.indicators.some((i) => i.type === 'punycode')
-          ? 'homograph_attack'
-          : 'suspicious_url';
+    const reconciliation = reconcileScanVerdict(risk.verdict, risk.score, llmParsed);
+    const finalVerdict = analysis.parseFailed ? 'INCONCLUSIVE' : reconciliation.verdict;
 
     const evidenceCount = analysis.factors.filter((f) => f.weight > 0).length;
-    const confidence = computeConfidence(evidenceCount, 'link', llmReady, false);
+    let confidence = computeConfidence(evidenceCount, 'link', llmReady, false, {
+      strongSignalCount: analysis.evidenceQuality.strongSignalCount,
+      weakSignalCount: analysis.evidenceQuality.weakSignalCount,
+      llmAgreement: llmParsed?.agreement,
+    });
+    if (reconciliation.confidenceCap !== undefined) confidence = Math.min(confidence, reconciliation.confidenceCap);
+    if (analysis.finalDestinationUnknown) confidence = Math.min(confidence, 0.6);
+    if (analysis.parseFailed) confidence = Math.min(confidence, 0.2);
+
     const analysisCompletedAt = new Date().toISOString();
+
+    const fallbackParts: string[] = [];
+    if (analysis.parseFailed) {
+      fallbackParts.push('The provided text could not be parsed as a URL — analysis is inconclusive, not benign.');
+    } else {
+      fallbackParts.push(`URL structural analysis identified ${evidenceCount} risk factor(s).`);
+      if (analysis.finalDestinationUnknown) fallbackParts.push('This URL is shortened or otherwise obscures its final destination — the actual target could not be verified.');
+      fallbackParts.push('External threat intelligence — domain reputation, IP reputation, malware/phishing databases, WHOIS/DNS, and SSL/TLS verification — is NOT configured. The URL\'s reputation is unknown, not verified clean.');
+    }
+    if (reconciliation.reconciliationNote) fallbackParts.push(reconciliation.reconciliationNote);
 
     const result: ScanResult = {
       scanType: 'link',
-      verdict: risk.verdict,
-      verdictLabel: risk.verdictLabel,
+      verdict: finalVerdict,
+      verdictLabel: verdictLabelFor(finalVerdict),
       riskScore: risk.score,
       riskBand: risk.band,
       threatCategory,
@@ -90,17 +97,23 @@ This is a URL analysis — there is no email sender. Do NOT recommend "block sen
       severity: severityFromBand(risk.band),
       evidence: factorsToEvidence(risk.factors),
       indicators: analysis.indicators,
-      explanation: llmReasoning || `URL structural analysis identified ${evidenceCount} risk factor(s). External threat intelligence — domain reputation, IP reputation, malware databases, phishing databases, WHOIS/DNS, and SSL/TLS verification — is NOT configured. The URL's reputation is unknown, not verified clean. Assessment is based on URL structure and heuristics only.`,
-      recommendedActions: actionsForRisk(risk.verdict, 'link', threatCategory),
+      explanation: llmReasoning || fallbackParts.join(' '),
+      recommendedActions: actionsForRisk(finalVerdict, 'link', threatCategory),
       limitations: standardLimitations('link'),
       llmReasoning,
       metadata: {
         hostname: analysis.urlInfo?.hostname,
+        apexDomain: analysis.hostnameApex?.apexDomain,
         protocol: analysis.urlInfo?.protocol,
         isIp: analysis.urlInfo?.isIp,
         tld: analysis.urlInfo?.tld,
         threatIntelAvailable: false,
+        finalDestinationUnknown: analysis.finalDestinationUnknown,
+        parseFailed: analysis.parseFailed,
         llmUsed: llmReady,
+        llmAgreement: llmParsed?.agreement || null,
+        deterministicVerdict: risk.verdict,
+        needsManualReview: reconciliation.needsManualReview,
         analysisStartedAt,
         analysisCompletedAt,
       },

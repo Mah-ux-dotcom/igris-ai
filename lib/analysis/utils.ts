@@ -11,6 +11,11 @@ export interface UrlInfo {
   tld: string;
   query: string;
   fragment: string;
+  // Userinfo (the "user[:pass]@" portion before the hostname), if present.
+  // The URL spec resolves the ACTUAL hostname correctly regardless of what
+  // this contains, but a userinfo that looks like a domain/brand name is a
+  // classic visual-deception technique (e.g. https://microsoft.com@evil.example/).
+  username: string;
 }
 
 export function parseUrl(raw: string): UrlInfo | null {
@@ -35,6 +40,7 @@ export function parseUrl(raw: string): UrlInfo | null {
       tld,
       query: u.search,
       fragment: u.hash,
+      username: u.username,
     };
   } catch {
     return null;
@@ -181,7 +187,16 @@ export function hasEncodedChars(url: string): boolean {
 
 export function hasShortener(url: string): boolean {
   const shorteners = ['bit.ly', 'tinyurl.com', 't.co', 'goo.gl', 'ow.ly', 'is.gd', 'buff.ly', 'rebrand.ly', 'shorturl.at', 'cutt.ly'];
-  return shorteners.some((s) => url.toLowerCase().includes(s));
+  // Match against the actual hostname, not a raw substring of the whole
+  // URL — a naive .includes('t.co') check matches "t.co" inside completely
+  // unrelated hostnames like "microsoft.com" ("...sof-t.co-m...").
+  try {
+    const withProto = /^https?:\/\//i.test(url) ? url : `http://${url}`;
+    const hostname = new URL(withProto).hostname.replace(/^www\./i, '').toLowerCase();
+    return shorteners.some((s) => hostname === s || hostname.endsWith(`.${s}`));
+  } catch {
+    return false;
+  }
 }
 
 export function detectAiGeneratedText(text: string): string[] {

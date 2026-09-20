@@ -155,6 +155,33 @@ export function actionsForRisk(
     });
   }
 
+  // Account takeover / OTP relay requests
+  if (threatCategory.includes('account_takeover')) {
+    actions.push({
+      action: 'Never share a verification code',
+      type: 'recommendation',
+      detail: 'Do not read back, forward, or share any one-time or verification code with anyone who contacts you. Legitimate providers never ask for this. Contact the provider directly using a known number or app.',
+    });
+  }
+
+  // Prize / lottery / advance-fee scams
+  if (threatCategory.includes('prize') || threatCategory.includes('lottery')) {
+    actions.push({
+      action: 'Do not pay any fee to claim a prize',
+      type: 'recommendation',
+      detail: 'Legitimate prizes and rewards never require an upfront payment to release them. Do not send money, gift cards, or personal/financial details to claim this.',
+    });
+  }
+
+  // Document malware / macros
+  if (threatCategory.includes('document_malware') || threatCategory.includes('macro')) {
+    actions.push({
+      action: 'Do not enable macros or editing',
+      type: 'recommendation',
+      detail: 'If prompted to "enable macros," "enable editing," or "enable content," do not do so. This is a common technique to execute malicious code from a document.',
+    });
+  }
+
   // Audio-specific
   if (scanType === 'audio') {
     actions.push({

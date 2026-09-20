@@ -157,6 +157,50 @@ describe('TEST 5 — executive/BEC', () => {
   });
 });
 
+// Regression: an earlier version of the BEC composite scored this exact
+// combination (authority claim + direct $48,000 wire request + urgency +
+// secrecy) at only +36 — high enough to clear the isBEC gate but too low to
+// reflect how severe the combination actually is. The under-score had two
+// causes: (1) the secrecy detector only matched a fixed phrase list and
+// missed this paraphrasing ("don't mention this to anyone" vs. its listed
+// "don't tell anyone"), so the secrecy bonus silently failed to apply, and
+// (2) the composite used flat, capped additive bonuses instead of scaling
+// with how many independent dimensions of evidence were reinforcing each
+// other. Both are fixed: secrecy/financial detection now also matches the
+// underlying grammatical pattern (not just literal phrases), and the
+// composite weight now escalates with the reinforcing-dimension count.
+describe('Regression — BEC composite under-scoring (+36 -> should reflect severity)', () => {
+  const { analysis, risk, threatCategory } = run({
+    sender: 'cfo@example-corp.com',
+    subject: 'Confidential wire request',
+    body: 'I am the CFO. I need you to process a wire transfer of $48,000 immediately. Please don\'t mention this to anyone until it\'s done.',
+  });
+
+  it('detects all four combined signals: authority claim, financial request, urgency, secrecy', () => {
+    expect(analysis.impersonation.authorityClaims.length).toBeGreaterThan(0);
+    expect(analysis.impersonation.actionRequests.length).toBeGreaterThan(0);
+    expect(analysis.financialSignals.strong.length).toBeGreaterThan(0);
+    expect(analysis.urgencyPhrases.length).toBeGreaterThan(0);
+    expect(analysis.impersonation.secrecySignals.length).toBeGreaterThan(0);
+    expect(analysis.impersonation.isBEC).toBe(true);
+  });
+
+  it('the BEC composite factor weight reflects the combined severity (well above the old +36)', () => {
+    const becFactor = analysis.factors.find((f) => f.label === 'Executive authority claim combined with a financial request');
+    expect(becFactor).toBeDefined();
+    expect(becFactor!.weight).toBeGreaterThanOrEqual(60);
+  });
+
+  it('produces a High-Risk (or Malicious) verdict, not merely Suspicious', () => {
+    expect(['HIGH_RISK', 'MALICIOUS']).toContain(risk.verdict);
+    expect(risk.score).toBeGreaterThanOrEqual(50);
+  });
+
+  it('threat category is business_email_compromise', () => {
+    expect(threatCategory).toBe('business_email_compromise');
+  });
+});
+
 describe('TEST 6 — benign urgency', () => {
   const { analysis, risk } = run({
     sender: 'colleague@example-corp.com',

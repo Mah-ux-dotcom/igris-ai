@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { analyzeAudio, AudioInput } from '@/lib/analysis/audio';
+import { analyzeAudio, deriveAudioThreatCategory, AudioInput } from '@/lib/analysis/audio';
 import { computeRisk, factorsToEvidence, actionsForRisk, standardLimitations, computeConfidence } from '@/lib/risk-engine';
-import { ScanResult, severityFromBand } from '@/lib/types';
-import { runLLM, isLLMConfigured, IGRIS_SYSTEM_PROMPT } from '@/lib/llm';
+import { ScanResult, severityFromBand, verdictLabel as verdictLabelFor } from '@/lib/types';
+import { runLLM, isLLMConfigured } from '@/lib/llm';
+import { buildGenericSystemPrompt, buildGenericUserPrompt, parseScanLLMResponse, reconcileScanVerdict } from '@/lib/analysis/scan-llm';
 import { supabase } from '@/lib/supabase';
 import crypto from 'crypto';
 
@@ -49,60 +50,69 @@ export async function POST(req: NextRequest) {
     const analysis = analyzeAudio(input);
     const risk = computeRisk(analysis.factors.filter((f) => f.weight > 0), 'audio');
     const inputHash = crypto.createHash('sha256').update(Buffer.from(arrayBuffer)).digest('hex').slice(0, 16);
+    const threatCategory = deriveAudioThreatCategory(analysis);
 
+    // Audio without a deepfake model is inherently INCONCLUSIVE when there is
+    // no metadata-level anomaly at all — a clean file is "unverifiable", not
+    // "confirmed benign".
+    let baseVerdict = risk.verdict;
+    if (risk.score === 0) baseVerdict = 'INCONCLUSIVE';
+
+    let llmParsed: ReturnType<typeof parseScanLLMResponse> | undefined;
     let llmReasoning: string | undefined;
     const llmReady = isLLMConfigured();
     if (llmReady) {
       try {
-        const userPrompt = `Assess this audio file for potential synthetic/deepfake characteristics:
-
-FILE: ${file.name}
-SIZE: ${input.fileSize} bytes
-FORMAT: ${analysis.format}
-DURATION: ${analysis.duration ? analysis.duration.toFixed(1) + 's' : 'unknown'}
-
-TECHNICAL FINDINGS (metadata-based only):
-${analysis.detectedAnomalies.length > 0 ? analysis.detectedAnomalies.map((a) => `- ${a}`).join('\n') : '- No metadata anomalies detected'}
-
-ANALYSIS PERFORMED:
-${analysis.analysisPerformed.map((a) => `- ${a}`).join('\n')}
-
-ANALYSIS UNAVAILABLE — NOT PERFORMED:
-${analysis.analysisUnavailable.map((a) => `- ${a}`).join('\n')}
-
-RISK SCORE: ${risk.score}/100 (${risk.band})
-VERDICT FROM DETERMINISTIC ANALYSIS: ${risk.verdict}
-
-CRITICAL CONSTRAINTS:
-- A dedicated deepfake-detection ML model is NOT connected
-- Spectral analysis is NOT available
-- Speaker voiceprint comparison is NOT available
-- Do NOT claim the audio is "definitely AI-generated" or "definitely authentic"
-- Do NOT claim any analysis was performed that was not actually performed
-- Use cautious language: "consistent with", "may warrant further investigation", "cannot confirm or rule out"
-
-The correct response when evidence is insufficient is INCONCLUSIVE, not a definitive benign or malicious verdict.`;
-        llmReasoning = await runLLM(IGRIS_SYSTEM_PROMPT, [{ role: 'user', content: userPrompt }], { maxTokens: 1000 });
+        const evidenceLines = analysis.factors.filter((f) => f.weight > 0).map((f) => `- [${f.category}] ${f.label}: ${f.detail} (+${f.weight})`).join('\n') || '- No metadata anomalies detected';
+        const contextLines = `OBSERVED METADATA (measured, not inferred):\n${analysis.observedMetadata.map((o) => `- ${o}`).join('\n')}\n\nHEURISTIC SUSPICION (derived from metadata only, NOT acoustic analysis):\n${analysis.detectedAnomalies.map((a) => `- ${a}`).join('\n') || '- none'}`;
+        const userPrompt = buildGenericUserPrompt({
+          artifactLabel: 'audio file',
+          evidenceLines,
+          contextLines,
+          riskScore: risk.score,
+          riskBand: risk.band,
+          preliminaryVerdict: baseVerdict,
+          externalStatusLines: analysis.analysisUnavailable.map((a) => `- ${a}: NOT AVAILABLE`).join('\n'),
+          untrustedContent: `FILE: ${file.name}\nDECLARED FORMAT: ${analysis.format}\nDURATION: ${analysis.duration ? analysis.duration.toFixed(1) + 's' : 'unknown'}`,
+          extraInstruction: 'You have NOT been given the actual audio waveform — only metadata and heuristic text descriptions. NEVER claim you analyzed the voice, tone, speech content, or spectral characteristics directly. The correct response when evidence is insufficient is INCONCLUSIVE, not a definitive benign or malicious verdict.',
+        });
+        const raw = await runLLM(buildGenericSystemPrompt('audio file'), [{ role: 'user', content: userPrompt }], { maxTokens: 900 });
+        llmParsed = parseScanLLMResponse(raw);
+        llmReasoning = llmParsed.narrative;
       } catch {
         llmReasoning = undefined;
+        llmParsed = undefined;
       }
     }
 
-    // Audio without a deepfake model is inherently INCONCLUSIVE if no strong anomalies
-    let finalVerdict = risk.verdict;
-    if (risk.score === 0) {
-      finalVerdict = 'INCONCLUSIVE';
-    }
+    const reconciliation = reconcileScanVerdict(baseVerdict, risk.score, llmParsed);
+    const finalVerdict = reconciliation.verdict;
 
-    const threatCategory = 'audio_deepfake_assessment';
     const evidenceCount = analysis.factors.filter((f) => f.weight > 0).length;
-    const confidence = computeConfidence(evidenceCount, 'audio', llmReady, false);
+    // Deliberately the LEGACY (count-based) confidence formula, unchanged —
+    // it already caps audio confidence at 0.45 without external
+    // verification, which is the correct, conservative behavior here.
+    let confidence = computeConfidence(evidenceCount, 'audio', llmReady, false);
+    if (reconciliation.confidenceCap !== undefined) confidence = Math.min(confidence, reconciliation.confidenceCap);
+
     const analysisCompletedAt = new Date().toISOString();
+
+    const fallbackParts: string[] = [];
+    if (analysis.detectedAnomalies.length > 0) {
+      fallbackParts.push(`Audio metadata analysis identified ${analysis.detectedAnomalies.length} anomaly/anomalies: ${analysis.detectedAnomalies.join('; ')}.`);
+    } else {
+      fallbackParts.push('Audio metadata analysis identified no anomalies.');
+    }
+    fallbackParts.push('A dedicated deepfake-detection model is not connected, so definitive classification of the voice/speech content is not possible. Spectral analysis, voiceprint comparison, and temporal coherence analysis are unavailable.');
+    fallbackParts.push(analysis.detectedAnomalies.length > 0
+      ? 'The available metadata evidence may warrant further investigation but does not confirm manipulation.'
+      : 'Without specialized tooling, the audio cannot be definitively classified as synthetic or authentic — this is an unverified result, not a verified-safe one.');
+    if (reconciliation.reconciliationNote) fallbackParts.push(reconciliation.reconciliationNote);
 
     const result: ScanResult = {
       scanType: 'audio',
       verdict: finalVerdict,
-      verdictLabel: finalVerdict === 'INCONCLUSIVE' ? 'Inconclusive' : risk.verdictLabel,
+      verdictLabel: verdictLabelFor(finalVerdict),
       riskScore: risk.score,
       riskBand: risk.band,
       threatCategory,
@@ -110,8 +120,8 @@ The correct response when evidence is insufficient is INCONCLUSIVE, not a defini
       severity: severityFromBand(risk.band),
       evidence: factorsToEvidence(analysis.factors),
       indicators: analysis.indicators,
-      explanation: llmReasoning || `Audio metadata analysis ${analysis.detectedAnomalies.length > 0 ? `identified ${analysis.detectedAnomalies.length} anomaly/anomalies: ${analysis.detectedAnomalies.join('; ')}. However, ` : 'identified no metadata anomalies. '}a dedicated deepfake-detection model is not connected, so definitive classification is not possible. Spectral analysis, voiceprint comparison, and temporal coherence deep analysis are unavailable. ${analysis.detectedAnomalies.length > 0 ? 'The available evidence may warrant further investigation but does not confirm manipulation.' : 'Without specialized tooling, the audio cannot be definitively classified as synthetic or authentic.'}`,
-      recommendedActions: actionsForRisk(finalVerdict, 'audio', 'audio_deepfake'),
+      explanation: llmReasoning || fallbackParts.join(' '),
+      recommendedActions: actionsForRisk(finalVerdict, 'audio', threatCategory),
       limitations: standardLimitations('audio'),
       llmReasoning,
       metadata: {
@@ -120,10 +130,14 @@ The correct response when evidence is insufficient is INCONCLUSIVE, not a defini
         format: analysis.format,
         duration: analysis.duration,
         syntheticProbability: analysis.syntheticProbability,
+        observedMetadata: analysis.observedMetadata,
         analysisPerformed: analysis.analysisPerformed,
         analysisUnavailable: analysis.analysisUnavailable,
         detectedAnomalies: analysis.detectedAnomalies,
         llmUsed: llmReady,
+        llmAgreement: llmParsed?.agreement || null,
+        deterministicVerdict: risk.verdict,
+        needsManualReview: reconciliation.needsManualReview,
         analysisStartedAt,
         analysisCompletedAt,
       },

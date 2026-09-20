@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { analyzeFile, isAllowedMimeType, MAX_FILE_SIZE, getFileType, FileInput } from '@/lib/analysis/file';
+import { analyzeFile, deriveFileThreatCategory, isAllowedMimeType, MAX_FILE_SIZE, FileInput } from '@/lib/analysis/file';
 import { computeRisk, factorsToEvidence, actionsForRisk, standardLimitations, computeConfidence } from '@/lib/risk-engine';
-import { ScanResult, severityFromBand } from '@/lib/types';
-import { runLLM, isLLMConfigured, IGRIS_SYSTEM_PROMPT } from '@/lib/llm';
+import { ScanResult, severityFromBand, verdictLabel as verdictLabelFor } from '@/lib/types';
+import { runLLM, isLLMConfigured } from '@/lib/llm';
+import { buildGenericSystemPrompt, buildGenericUserPrompt, parseScanLLMResponse, reconcileScanVerdict } from '@/lib/analysis/scan-llm';
 import { supabase } from '@/lib/supabase';
 import crypto from 'crypto';
 
@@ -98,61 +99,58 @@ export async function POST(req: NextRequest) {
     const analysis = analyzeFile(input);
     const risk = computeRisk(analysis.factors, 'file');
     const inputHash = crypto.createHash('sha256').update(Buffer.from(arrayBuffer)).digest('hex').slice(0, 16);
+    const threatCategory = deriveFileThreatCategory(analysis);
 
+    let llmParsed: ReturnType<typeof parseScanLLMResponse> | undefined;
     let llmReasoning: string | undefined;
     const llmReady = isLLMConfigured();
     if (llmReady) {
       try {
-        const userPrompt = `Analyze this uploaded file:
-
-FILE: ${file.name}
-SIZE: ${file.size} bytes
-TYPE: ${analysis.fileType} (${effectiveMime})
-TEXT EXTRACTION LENGTH: ${extractedText.length} characters
-
-EXTRACTED TEXT CONTENT (first 2000 chars):
-${extractedText.slice(0, 2000) || '(no text content extracted — possibly a binary/image file, or extraction not supported for this format)'}
-
-DETERMINISTIC EVIDENCE:
-${analysis.factors.filter((f) => f.weight > 0).map((f) => `- [${f.category}] ${f.label}: ${f.detail} (+${f.weight})`).join('\n') || '- No specific indicators detected in extracted content'}
-
-DETECTED PATTERNS:
-${analysis.detectedPatterns.map((p) => `- ${p}`).join('\n') || '- None'}
-
-RISK SCORE: ${risk.score}/100 (${risk.band})
-VERDICT FROM DETERMINISTIC ANALYSIS: ${risk.verdict}
-
-EXTERNAL INTELLIGENCE STATUS:
-- Antivirus engine: NOT CONNECTED
-- Sandbox detonation: NOT PERFORMED
-- File was analyzed statically — NOT executed
-- No malware database is configured
-
-IMPORTANT: If no text was extracted and no indicators were found, state that the analysis is limited by the extraction capabilities — do NOT claim the file is safe. "No indicators detected" does NOT mean "safe."`;
-        llmReasoning = await runLLM(IGRIS_SYSTEM_PROMPT, [{ role: 'user', content: userPrompt }], { maxTokens: 1000 });
+        const evidenceLines = analysis.factors.filter((f) => f.weight > 0).map((f) => `- [${f.category}] ${f.label}: ${f.detail} (+${f.weight})`).join('\n') || '- No specific indicators detected in extracted content';
+        const contextLines = `FILE: ${file.name}\nSIZE: ${file.size} bytes\nTYPE: ${analysis.fileType} (${effectiveMime})\nTEXT EXTRACTION LENGTH: ${extractedText.length} characters\nDETECTED PATTERNS: ${analysis.detectedPatterns.join('; ') || 'none'}`;
+        const userPrompt = buildGenericUserPrompt({
+          artifactLabel: 'uploaded file',
+          evidenceLines,
+          contextLines,
+          riskScore: risk.score,
+          riskBand: risk.band,
+          preliminaryVerdict: risk.verdict,
+          externalStatusLines: '- Antivirus engine: NOT CONNECTED\n- Sandbox detonation: NOT PERFORMED (file was analyzed statically only, never executed)\n- Hash/reputation database: NOT CHECKED\n- No malware database is configured',
+          untrustedContent: extractedText.slice(0, 2000) || '(no text content extracted — possibly a binary/image file, or extraction not supported for this format)',
+          extraInstruction: 'If no text was extracted and no indicators were found, say the analysis is limited by extraction capability — do NOT claim the file is safe. "No indicators detected" is not the same as "verified safe."',
+        });
+        const raw = await runLLM(buildGenericSystemPrompt('uploaded file'), [{ role: 'user', content: userPrompt }], { maxTokens: 1000 });
+        llmParsed = parseScanLLMResponse(raw);
+        llmReasoning = llmParsed.narrative;
       } catch {
         llmReasoning = undefined;
+        llmParsed = undefined;
       }
     }
 
-    const threatCategory = analysis.indicators.some((i) => i.type === 'macro_indicator')
-      ? 'document_malware'
-      : analysis.indicators.some((i) => i.type === 'banking_details')
-        ? 'fake_invoice_fraud'
-        : analysis.indicators.some((i) => i.type === 'financial_content')
-          ? 'financial_fraud'
-          : analysis.indicators.some((i) => i.type === 'embedded_url')
-            ? 'phishing_document'
-            : 'suspicious_file';
+    const reconciliation = reconcileScanVerdict(risk.verdict, risk.score, llmParsed);
+    const finalVerdict = reconciliation.verdict;
 
     const evidenceCount = analysis.factors.filter((f) => f.weight > 0).length;
-    const confidence = computeConfidence(evidenceCount, 'file', llmReady, false);
+    let confidence = computeConfidence(evidenceCount, 'file', llmReady, false, {
+      strongSignalCount: analysis.evidenceQuality.strongSignalCount,
+      weakSignalCount: analysis.evidenceQuality.weakSignalCount,
+      llmAgreement: llmParsed?.agreement,
+    });
+    if (reconciliation.confidenceCap !== undefined) confidence = Math.min(confidence, reconciliation.confidenceCap);
+    if (extractedText.length === 0) confidence = Math.min(confidence, 0.6);
+
     const analysisCompletedAt = new Date().toISOString();
+
+    const fallbackParts: string[] = [`Static file analysis identified ${evidenceCount} risk factor(s) in ${extractedText.length > 0 ? 'the extracted text content' : 'the file metadata'}.`];
+    if (extractedText.length === 0) fallbackParts.push('Text extraction yielded no content for this format — analysis is limited to filename and metadata.');
+    fallbackParts.push('No antivirus engine or sandbox is connected — the file was analyzed statically without execution. Absence of indicators does not guarantee the file is safe.');
+    if (reconciliation.reconciliationNote) fallbackParts.push(reconciliation.reconciliationNote);
 
     const result: ScanResult = {
       scanType: 'file',
-      verdict: risk.verdict,
-      verdictLabel: risk.verdictLabel,
+      verdict: finalVerdict,
+      verdictLabel: verdictLabelFor(finalVerdict),
       riskScore: risk.score,
       riskBand: risk.band,
       threatCategory,
@@ -160,8 +158,8 @@ IMPORTANT: If no text was extracted and no indicators were found, state that the
       severity: severityFromBand(risk.band),
       evidence: factorsToEvidence(risk.factors),
       indicators: analysis.indicators,
-      explanation: llmReasoning || `Static file analysis identified ${evidenceCount} risk factor(s) in ${extractedText.length > 0 ? 'the extracted text content' : 'the file metadata'}. ${extractedText.length === 0 ? 'Text extraction yielded no content for this format — analysis is limited to filename and metadata. ' : ''}No antivirus engine or sandbox is connected — the file was analyzed statically without execution. Absence of indicators does not guarantee the file is safe.`,
-      recommendedActions: actionsForRisk(risk.verdict, 'file', threatCategory),
+      explanation: llmReasoning || fallbackParts.join(' '),
+      recommendedActions: actionsForRisk(finalVerdict, 'file', threatCategory),
       limitations: standardLimitations('file'),
       llmReasoning,
       metadata: {
@@ -172,6 +170,9 @@ IMPORTANT: If no text was extracted and no indicators were found, state that the
         extractedTextLength: extractedText.length,
         urlCount: analysis.extractedUrls.length,
         llmUsed: llmReady,
+        llmAgreement: llmParsed?.agreement || null,
+        deterministicVerdict: risk.verdict,
+        needsManualReview: reconciliation.needsManualReview,
         analysisStartedAt,
         analysisCompletedAt,
       },

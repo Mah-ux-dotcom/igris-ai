@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { analyzeText } from '@/lib/analysis/text';
+import { analyzeText, deriveTextThreatCategory } from '@/lib/analysis/text';
 import { computeRisk, factorsToEvidence, actionsForRisk, standardLimitations, computeConfidence } from '@/lib/risk-engine';
-import { ScanResult, severityFromBand } from '@/lib/types';
-import { runLLM, isLLMConfigured, IGRIS_SYSTEM_PROMPT } from '@/lib/llm';
+import { ScanResult, severityFromBand, verdictLabel as verdictLabelFor } from '@/lib/types';
+import { runLLM, isLLMConfigured } from '@/lib/llm';
+import { buildGenericSystemPrompt, buildGenericUserPrompt, parseScanLLMResponse, reconcileScanVerdict } from '@/lib/analysis/scan-llm';
 import { supabase } from '@/lib/supabase';
 import crypto from 'crypto';
 
@@ -24,59 +25,65 @@ export async function POST(req: NextRequest) {
     const analysis = analyzeText(text, channel);
     const risk = computeRisk(analysis.factors, 'text');
     const inputHash = crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
+    const threatCategory = deriveTextThreatCategory(analysis);
 
+    let llmParsed: ReturnType<typeof parseScanLLMResponse> | undefined;
     let llmReasoning: string | undefined;
     const llmReady = isLLMConfigured();
     if (llmReady) {
       try {
-        const userPrompt = `Analyze this ${channel || 'text'} message:
-
-"${text.slice(0, 2000)}"
-
-DETERMINISTIC EVIDENCE:
-- URLs found: ${analysis.extractedUrls.length > 0 ? analysis.extractedUrls.join(', ') : 'none'}
-- Urgency phrases: ${analysis.urgencyPhrases.join(', ') || 'none'}
-- Financial phrases: ${analysis.financialPhrases.join(', ') || 'none'}
-- Credential phrases: ${analysis.credentialPhrases.join(', ') || 'none'}
-- Impersonation phrases: ${analysis.impersonationPhrases.join(', ') || 'none'}
-- AI-generated content signals: ${analysis.aiSignals.join('; ') || 'none'}
-
-INDICATORS:
-${analysis.indicators.map((i) => `- [${i.severity}] ${i.type}: ${i.value}`).join('\n') || '- none'}
-
-RISK SCORE: ${risk.score}/100 (${risk.band})
-VERDICT FROM DETERMINISTIC ANALYSIS: ${risk.verdict}
-
-EXTERNAL INTELLIGENCE STATUS:
-- Sender verification: NOT POSSIBLE for text messages
-- URL reputation: NOT CHECKED (no provider configured)
-- No external threat-intelligence provider is configured.
-
-Remember: "urgent" alone is NOT sufficient for phishing. Evaluate whether the combination of signals is materially suspicious. Do NOT invent evidence.`;
-        llmReasoning = await runLLM(IGRIS_SYSTEM_PROMPT, [{ role: 'user', content: userPrompt }], { maxTokens: 1000 });
+        const evidenceLines = analysis.factors.filter((f) => f.weight > 0).map((f) => `- [${f.category}] ${f.label}: ${f.detail} (+${f.weight})`).join('\n') || '- No specific indicators detected';
+        const contextLines = `CONTEXTUAL SIGNAL SUMMARY:
+- Authority claims: ${analysis.impersonation.authorityClaims.join(', ') || 'none'}
+- OTP/code relay requests: ${analysis.otpRelayPhrases.join(', ') || 'none'}
+- Prize/reward claim + fee request combo: ${analysis.prizeSignals.claim.length > 0 && analysis.prizeSignals.feeRequest.length > 0 ? 'YES' : 'no'}
+- Credential request (strong): ${analysis.credentialSignals.strong.join(', ') || 'none'}
+- Credential negation/benign-warning detected: ${analysis.credentialSignals.negated.join(', ') || 'none'}
+- Financial destination-change phrases: ${analysis.financialSignals.destinationChange.join(', ') || 'none'}
+- URLs found: ${analysis.extractedUrls.length > 0 ? analysis.extractedUrls.join(', ') : 'none'}`;
+        const userPrompt = buildGenericUserPrompt({
+          artifactLabel: `${channel || 'text'} message`,
+          evidenceLines,
+          contextLines,
+          riskScore: risk.score,
+          riskBand: risk.band,
+          preliminaryVerdict: risk.verdict,
+          externalStatusLines: '- Sender verification: NOT POSSIBLE for text messages\n- URL reputation: NOT CHECKED (no provider configured)\n- No external threat-intelligence provider is configured.',
+          untrustedContent: text.slice(0, 2000),
+          extraInstruction: '"urgent" or "password" appearing alone is NOT sufficient for a phishing verdict — evaluate whether the combination of signals is materially suspicious.',
+        });
+        const raw = await runLLM(buildGenericSystemPrompt(`${channel || 'text'} message`), [{ role: 'user', content: userPrompt }], { maxTokens: 1000 });
+        llmParsed = parseScanLLMResponse(raw);
+        llmReasoning = llmParsed.narrative;
       } catch {
         llmReasoning = undefined;
+        llmParsed = undefined;
       }
     }
 
-    const threatCategory = analysis.credentialPhrases.length > 0
-      ? 'credential_phishing'
-      : analysis.financialPhrases.length > 0
-        ? 'financial_scam'
-        : analysis.impersonationPhrases.length > 0
-          ? 'impersonation'
-          : analysis.urgencyPhrases.length > 0
-            ? 'social_engineering'
-            : 'suspicious_message';
+    const reconciliation = reconcileScanVerdict(risk.verdict, risk.score, llmParsed);
+    const finalVerdict = reconciliation.verdict;
 
     const evidenceCount = analysis.factors.filter((f) => f.weight > 0).length;
-    const confidence = computeConfidence(evidenceCount, 'text', llmReady, false);
+    let confidence = computeConfidence(evidenceCount, 'text', llmReady, false, {
+      strongSignalCount: analysis.evidenceQuality.strongSignalCount,
+      weakSignalCount: analysis.evidenceQuality.weakSignalCount,
+      llmAgreement: llmParsed?.agreement,
+    });
+    if (reconciliation.confidenceCap !== undefined) confidence = Math.min(confidence, reconciliation.confidenceCap);
+
     const analysisCompletedAt = new Date().toISOString();
+
+    const fallbackParts: string[] = [`Analysis identified ${evidenceCount} risk factor(s) in the message. Sender identity could not be verified for text messages.`];
+    if (analysis.otpRelayPhrases.length > 0) fallbackParts.push('Message asks the recipient to relay a verification code — a known account-takeover technique.');
+    if (analysis.extractedUrls.length > 0) fallbackParts.push('URLs were found in the message and independently analyzed.');
+    fallbackParts.push('External URL reputation and sender-verification services are not configured.');
+    if (reconciliation.reconciliationNote) fallbackParts.push(reconciliation.reconciliationNote);
 
     const result: ScanResult = {
       scanType: 'text',
-      verdict: risk.verdict,
-      verdictLabel: risk.verdictLabel,
+      verdict: finalVerdict,
+      verdictLabel: verdictLabelFor(finalVerdict),
       riskScore: risk.score,
       riskBand: risk.band,
       threatCategory,
@@ -84,15 +91,19 @@ Remember: "urgent" alone is NOT sufficient for phishing. Evaluate whether the co
       severity: severityFromBand(risk.band),
       evidence: factorsToEvidence(risk.factors),
       indicators: analysis.indicators,
-      explanation: llmReasoning || `Analysis identified ${evidenceCount} risk factor(s) in the message. Sender identity could not be verified for text messages. ${analysis.extractedUrls.length > 0 ? 'URLs were found in the message. ' : ''}External URL reputation services are not configured.`,
-      recommendedActions: actionsForRisk(risk.verdict, 'text', threatCategory),
+      explanation: llmReasoning || fallbackParts.join(' '),
+      recommendedActions: actionsForRisk(finalVerdict, 'text', threatCategory),
       limitations: standardLimitations('text'),
       llmReasoning,
       metadata: {
         channel: channel || 'text',
         urlCount: analysis.extractedUrls.length,
         urgencyCount: analysis.urgencyPhrases.length,
+        isBEC: analysis.impersonation.isBEC,
         llmUsed: llmReady,
+        llmAgreement: llmParsed?.agreement || null,
+        deterministicVerdict: risk.verdict,
+        needsManualReview: reconciliation.needsManualReview,
         analysisStartedAt,
         analysisCompletedAt,
       },

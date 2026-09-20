@@ -1,0 +1,128 @@
+import { describe, it, expect } from 'vitest';
+import { analyzeText, deriveTextThreatCategory } from '../text';
+import { computeRisk } from '../../risk-engine';
+
+function run(text: string, channel?: string) {
+  const analysis = analyzeText(text, channel);
+  const risk = computeRisk(analysis.factors, 'text');
+  const threatCategory = deriveTextThreatCategory(analysis);
+  return { analysis, risk, threatCategory };
+}
+
+describe('Benign messages', () => {
+  it('a normal meeting confirmation is LIKELY_BENIGN', () => {
+    const { risk, threatCategory } = run('Hey, are we still on for lunch tomorrow at noon?');
+    expect(risk.verdict).toBe('LIKELY_BENIGN');
+    expect(threatCategory).toBe('benign');
+  });
+
+  it('"password" alone does not mean phishing', () => {
+    const { risk } = run('Can you remind me what the wifi password is?');
+    expect(risk.verdict).toBe('LIKELY_BENIGN');
+  });
+
+  it('"urgent" alone does not mean phishing', () => {
+    const { risk } = run('This is urgent — call me back when you get a chance.');
+    expect(risk.verdict).toBe('LIKELY_BENIGN');
+  });
+
+  it('a normal security warning about not sharing passwords is not flagged as credential harvesting', () => {
+    const { analysis, risk } = run('Reminder: never share your password with anyone, including IT staff.');
+    expect(risk.verdict).toBe('LIKELY_BENIGN');
+    expect(analysis.factors.filter((f) => f.category === 'credential' && f.weight >= 15)).toHaveLength(0);
+  });
+
+  it('a legitimate one-time-code SMS (mention, not relay request) is benign', () => {
+    const { risk, analysis } = run('Your verification code is 482913. Do not share this code with anyone.');
+    expect(risk.verdict).toBe('LIKELY_BENIGN');
+    expect(analysis.otpRelayPhrases).toHaveLength(0);
+  });
+});
+
+describe('Credential phishing', () => {
+  it('flags a direct credential request', () => {
+    const { risk, threatCategory } = run('Your account will be suspended. Verify your account immediately by clicking here to verify your account.');
+    expect(['SUSPICIOUS', 'HIGH_RISK', 'MALICIOUS']).toContain(risk.verdict);
+    expect(threatCategory).toBe('credential_phishing');
+  });
+});
+
+describe('Account takeover — OTP relay request', () => {
+  const { analysis, risk, threatCategory } = run('This is your bank. We detected fraud on your account. Please read us the code we just sent to confirm your identity.');
+
+  it('flags the OTP relay request as a strong signal', () => {
+    expect(analysis.otpRelayPhrases.length).toBeGreaterThan(0);
+    expect(risk.score).toBeGreaterThanOrEqual(20);
+  });
+
+  it('threat category is account_takeover', () => {
+    expect(threatCategory).toBe('account_takeover');
+  });
+});
+
+describe('Financial scam / payment request', () => {
+  it('flags a direct wire request with a changed destination', () => {
+    const { risk, threatCategory } = run('Please transfer funds to our new bank account today, the old one is closed.');
+    expect(risk.score).toBeGreaterThan(0);
+    expect(['financial_scam', 'suspicious']).toContain(threatCategory);
+  });
+});
+
+describe('Prize / reward scam', () => {
+  it('claim + fee request together are flagged strongly', () => {
+    const { analysis, risk, threatCategory } = run("Congratulations you have been selected as a winner! Just pay a small processing fee to claim your prize.");
+    expect(analysis.prizeSignals.claim.length).toBeGreaterThan(0);
+    expect(analysis.prizeSignals.feeRequest.length).toBeGreaterThan(0);
+    expect(risk.score).toBeGreaterThanOrEqual(20);
+    expect(threatCategory).toBe('prize_scam');
+  });
+
+  it('a bare prize mention alone is weak', () => {
+    const { risk } = run('You have won a raffle ticket for the school fundraiser, come pick it up anytime.');
+    expect(risk.verdict).toBe('LIKELY_BENIGN');
+  });
+});
+
+describe('Requests for sensitive information', () => {
+  it('token + direct framing together are flagged', () => {
+    const { risk } = run('We need your social security number to process this. Please provide your social security number by replying to this text.');
+    expect(risk.score).toBeGreaterThan(0);
+  });
+});
+
+describe('Impersonation / BEC-style text scam', () => {
+  it('authority claim + financial request + urgency scores meaningfully', () => {
+    const { risk, threatCategory } = run("I am the CFO. I need you to wire $50,000 to our new account immediately. Don't mention this to anyone.");
+    expect(['HIGH_RISK', 'MALICIOUS']).toContain(risk.verdict);
+    expect(threatCategory).toBe('business_email_compromise');
+  });
+});
+
+describe('Malicious links embedded in messages', () => {
+  it('delegates to Link analysis and folds in a suspicious-link factor', () => {
+    const { analysis, risk } = run('Your account will be suspended, verify now: https://secure-login.micros0ft.com/verify-account');
+    const linkFactor = analysis.factors.find((f) => f.label === 'Message contains a suspicious link');
+    expect(linkFactor).toBeDefined();
+    expect(risk.score).toBeGreaterThan(0);
+  });
+
+  it('an ordinary benign link does not get folded in as suspicious', () => {
+    const { analysis } = run('Here is the article I mentioned: https://www.wikipedia.org/wiki/Example');
+    const linkFactor = analysis.factors.find((f) => f.label === 'Message contains a suspicious link');
+    expect(linkFactor).toBeUndefined();
+  });
+});
+
+describe('SMS-specific short URL heuristic stays weak', () => {
+  it('a short benign-looking URL in SMS does not alone cause high risk', () => {
+    const { risk } = run('Pickup ready: https://ex.co/a1', 'sms');
+    expect(['LIKELY_BENIGN', 'SUSPICIOUS']).toContain(risk.verdict);
+  });
+});
+
+describe('Coercion language stays weak standalone', () => {
+  it('"you must" alone is weak', () => {
+    const { risk } = run('You must submit the form by Friday to complete your registration.');
+    expect(risk.verdict).toBe('LIKELY_BENIGN');
+  });
+});
