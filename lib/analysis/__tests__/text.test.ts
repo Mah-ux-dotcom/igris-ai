@@ -60,6 +60,43 @@ describe('Account takeover — OTP relay request', () => {
   });
 });
 
+// Regression: the OTP-relay phrase list originally missed this exact
+// realistic phrasing ("reply to this message with the 6-digit verification
+// code") because it required a literal match like "reply with the code",
+// which never appears verbatim. Fixed by matching the underlying
+// grammatical pattern (relay verb + code reference) via a bounded regex,
+// with a negation guard so security-warning language ("never share your
+// code") is not misread as a request.
+describe('Regression — OTP relay request with realistic phrasing', () => {
+  const { analysis, risk, threatCategory } = run(
+    'URGENT: Your bank account will be suspended within 30 minutes.\n\n' +
+    'To prevent the suspension, reply to this message with the 6-digit verification code that was just sent to your phone. ' +
+    'Do not contact the bank while this verification is being processed.\n\n' +
+    'Failure to provide the code immediately will result in permanent account restrictions.',
+    'sms',
+  );
+
+  it('detects the relay request even without a literal phrase-list match', () => {
+    expect(analysis.otpRelayPhrases.length).toBeGreaterThan(0);
+  });
+
+  it('combines with account-threat and urgency for a materially elevated score', () => {
+    expect(analysis.accountThreatPhrases.length).toBeGreaterThan(0);
+    expect(risk.score).toBeGreaterThanOrEqual(30);
+    expect(risk.verdict).not.toBe('LIKELY_BENIGN');
+  });
+
+  it('threat category is account_takeover', () => {
+    expect(threatCategory).toBe('account_takeover');
+  });
+
+  it('a benign security warning using similar vocabulary is still not flagged', () => {
+    const benign = run('Security reminder: Never share your password, PIN, or one-time verification code with anyone. Our support team will never ask you to send these details through text message. If you receive a suspicious message, report it to the IT department.');
+    expect(benign.analysis.otpRelayPhrases).toHaveLength(0);
+    expect(benign.risk.verdict).toBe('LIKELY_BENIGN');
+  });
+});
+
 describe('Financial scam / payment request', () => {
   it('flags a direct wire request with a changed destination', () => {
     const { risk, threatCategory } = run('Please transfer funds to our new bank account today, the old one is closed.');
